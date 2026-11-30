@@ -270,6 +270,11 @@ def confirm_step(
     Confirmations are idempotent and may arrive out of order; committed
     progress only advances across contiguously fully-confirmed steps.
     Confirmations carrying a superseded generation are void and not counted.
+
+    The high-water mark is maintained with a per-step counter and contiguous
+    "islands" of fully-confirmed steps, so filling an early gap that releases
+    many already-collected steps costs a fixed number of primary-key lookups
+    rather than one COUNT per released step.
     """
     round_row = load_round(conn, round_id)
     conn.execute("BEGIN IMMEDIATE")
@@ -301,19 +306,68 @@ def confirm_step(
             (round_id, gen["seq"], step, canon(req.rank), utcnow()),
         )
         duplicate = cur.rowcount == 0
-
-        # Advance the high-water mark over contiguously fully-confirmed steps.
-        group_size = len(ranks)
         completed = gen["completed_steps"]
-        while completed < total_steps:
+        group_size = len(ranks)
+
+        if not duplicate:
+            # First confirmation for this rank: bump the step counter. The
+            # UPSERT only runs for real inserts, so n never double-counts.
             row = conn.execute(
-                "SELECT COUNT(*) AS c FROM confirmations"
-                " WHERE round_id = ? AND gen_seq = ? AND step = ?",
-                (round_id, gen["seq"], completed),
+                "INSERT INTO step_counts (round_id, gen_seq, step, n)"
+                " VALUES (?, ?, ?, 1)"
+                " ON CONFLICT (round_id, gen_seq, step)"
+                " DO UPDATE SET n = n + 1"
+                " RETURNING n",
+                (round_id, gen["seq"], step),
             ).fetchone()
-            if row["c"] < group_size:
-                break
-            completed += 1
+            step_full = row["n"] >= group_size
+
+            if step_full:
+                # Merge with the islands directly adjacent to this step.
+                # Each lookup is a primary-key / indexed point query and at
+                # most two neighbour rows can ever touch the new island.
+                lo = hi = step
+                prev_row = conn.execute(
+                    "SELECT lo FROM step_islands"
+                    " WHERE round_id = ? AND gen_seq = ? AND hi = ?",
+                    (round_id, gen["seq"], step - 1),
+                ).fetchone()
+                if prev_row is not None:
+                    lo = prev_row["lo"]
+                    conn.execute(
+                        "DELETE FROM step_islands"
+                        " WHERE round_id = ? AND gen_seq = ? AND lo = ?",
+                        (round_id, gen["seq"], lo),
+                    )
+                next_row = conn.execute(
+                    "SELECT hi FROM step_islands"
+                    " WHERE round_id = ? AND gen_seq = ? AND lo = ?",
+                    (round_id, gen["seq"], step + 1),
+                ).fetchone()
+                if next_row is not None:
+                    hi = next_row["hi"]
+                    conn.execute(
+                        "DELETE FROM step_islands"
+                        " WHERE round_id = ? AND gen_seq = ? AND lo = ?",
+                        (round_id, gen["seq"], step + 1),
+                    )
+                conn.execute(
+                    "INSERT INTO step_islands (round_id, gen_seq, lo, hi)"
+                    " VALUES (?, ?, ?, ?)",
+                    (round_id, gen["seq"], lo, hi),
+                )
+                # The high-water mark is exactly the island rooted at step 0.
+                # Re-reading it (one primary-key lookup) also handles islands
+                # that were built out of order behind an earlier gap.
+                if lo <= completed:
+                    root = conn.execute(
+                        "SELECT hi FROM step_islands"
+                        " WHERE round_id = ? AND gen_seq = ? AND lo = 0",
+                        (round_id, gen["seq"]),
+                    ).fetchone()
+                    if root is not None:
+                        completed = root["hi"] + 1
+
         if completed != gen["completed_steps"]:
             conn.execute(
                 "UPDATE generations SET completed_steps = ?"
